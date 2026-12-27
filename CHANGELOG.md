@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Upgrade the RustCrypto `rsa` dependency from 0.9.10 to 0.10.0 and migrate the RA2ne implementation to its current fallible system-RNG and fixed-width public-key APIs.
+- Preserve the RA2ne RSAES-PKCS1-v1_5 16-byte server-random exchange with an interoperability regression test for noVNC-style fixed-width (2048-bit) public-key fields.
+
 ## 0.4.0
 
 - Add `scripts/install-windows.ps1` and its Command Prompt wrapper to check the Rust MSVC toolchain, make a locked release build, deploy `bin\kvnc.exe`, and safely initialize a missing per-user configuration without starting kVNC or overwriting an existing configuration.
