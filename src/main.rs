@@ -33,11 +33,12 @@ use eax::{
 use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use getrandom::SysRng;
 use image::{Rgba, RgbaImage, imageops::FilterType};
 #[cfg(target_os = "macos")]
 use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
-use rand::{RngCore, rngs::OsRng};
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey, traits::PublicKeyParts};
+use rand::rngs::OsRng;
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey, traits::PublicKeyParts};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -319,7 +320,7 @@ struct AuthFileConfig {
 struct AuthVerifier {
     username: String,
     password_hash: String,
-    private_key: Arc<RsaPrivateKey>,
+    private_key: Arc<PrivateKey>,
     public_key_fingerprint: String,
 }
 
@@ -1859,7 +1860,8 @@ fn build_auth_verifier(config: Option<&AuthFileConfig>) -> Result<Option<AuthVer
     PasswordHash::new(&config.password_hash).map_err(|error| {
         anyhow::anyhow!("auth.password_hash is not a valid PHC password hash: {error}")
     })?;
-    let private_key = RsaPrivateKey::new(&mut OsRng, RA2_RSA_BITS)
+    let mut crypto_rng = SysRng;
+    let private_key = PrivateKey::new(&mut crypto_rng, RA2_RSA_BITS)
         .context("could not generate the RA2ne server key")?;
     let public_key_fingerprint = ra2_public_key_fingerprint(&private_key)?;
     Ok(Some(AuthVerifier {
@@ -1870,13 +1872,13 @@ fn build_auth_verifier(config: Option<&AuthFileConfig>) -> Result<Option<AuthVer
     }))
 }
 
-fn ra2_public_key_fingerprint(private_key: &RsaPrivateKey) -> Result<String> {
-    let public_key = RsaPublicKey::from(private_key);
+fn ra2_public_key_fingerprint(private_key: &PrivateKey) -> Result<String> {
+    let public_key = PublicKey::from(private_key);
     let bytes = RA2_RSA_BITS / 8;
     let mut wire = Vec::with_capacity(4 + bytes * 2);
     wire.extend_from_slice(&(RA2_RSA_BITS as u32).to_be_bytes());
-    wire.extend_from_slice(&unsigned_fixed(public_key.n(), bytes)?);
-    wire.extend_from_slice(&unsigned_fixed(public_key.e(), bytes)?);
+    wire.extend_from_slice(&unsigned_fixed(&public_key.n_bytes(), bytes)?);
+    wire.extend_from_slice(&unsigned_fixed(&public_key.e_bytes(), bytes)?);
     Ok(sha256_fingerprint(&wire))
 }
 
@@ -2526,13 +2528,12 @@ async fn handshake(
     Ok(())
 }
 
-fn unsigned_fixed(value: &rsa::BigUint, bytes: usize) -> Result<Vec<u8>> {
-    let encoded = value.to_bytes_be();
+fn unsigned_fixed(encoded: &[u8], bytes: usize) -> Result<Vec<u8>> {
     if encoded.len() > bytes {
         bail!("RSA public key component exceeds advertised key length");
     }
     let mut fixed = vec![0; bytes];
-    fixed[bytes - encoded.len()..].copy_from_slice(&encoded);
+    fixed[bytes - encoded.len()..].copy_from_slice(encoded);
     Ok(fixed)
 }
 
@@ -2632,10 +2633,10 @@ async fn negotiate_ra2ne(
         "RA2ne: peer={peer} phase=server-public-key-send fingerprint_sha256={}",
         auth.public_key_fingerprint,
     ));
-    let server_public = RsaPublicKey::from(auth.private_key.as_ref());
+    let server_public = PublicKey::from(auth.private_key.as_ref());
     let server_bytes = RA2_RSA_BITS / 8;
-    let server_n = unsigned_fixed(server_public.n(), server_bytes)?;
-    let server_e = unsigned_fixed(server_public.e(), server_bytes)?;
+    let server_n = unsigned_fixed(&server_public.n_bytes(), server_bytes)?;
+    let server_e = unsigned_fixed(&server_public.e_bytes(), server_bytes)?;
     let mut server_public_wire = Vec::with_capacity(4 + server_bytes * 2);
     server_public_wire.extend_from_slice(&(RA2_RSA_BITS as u32).to_be_bytes());
     server_public_wire.extend_from_slice(&server_n);
@@ -2657,9 +2658,11 @@ async fn negotiate_ra2ne(
         client_n.len(),
         client_e.len()
     ));
-    let client_public = RsaPublicKey::new(
-        rsa::BigUint::from_bytes_be(&client_n),
-        rsa::BigUint::from_bytes_be(&client_e),
+    let client_public = PublicKey::new(
+        BoxedUint::from_be_slice(&client_n, u32::try_from(client_bits)?)
+            .context("RA2 client modulus has invalid width")?,
+        BoxedUint::from_be_slice(&client_e, u32::try_from(client_bits)?)
+            .context("RA2 client exponent has invalid width")?,
     )
     .context("RA2 client public key is invalid")?;
     let mut client_public_wire = Vec::with_capacity(4 + client_bytes * 2);
@@ -2693,9 +2696,10 @@ async fn negotiate_ra2ne(
         auth.public_key_fingerprint,
     ));
     let mut server_random = [0; 16];
-    OsRng.fill_bytes(&mut server_random);
+    getrandom::fill(&mut server_random).context("could not generate RA2 server random")?;
+    let mut crypto_rng = SysRng;
     let encrypted_server_random = client_public
-        .encrypt(&mut OsRng, Pkcs1v15Encrypt, &server_random)
+        .encrypt(&mut crypto_rng, Pkcs1v15Encrypt, &server_random)
         .context("could not encrypt RA2 server random")?;
     if encrypted_server_random.len() != client_bytes {
         bail!("RA2 encrypted server random has invalid length");
@@ -4093,9 +4097,9 @@ mod tests {
     use super::{MACOS_DISPLAY_ASSERTION_ARGUMENTS, MACOS_DISPLAY_WAKE_ARGUMENTS};
     use arboard::Error as ClipboardError;
     use flate2::{Compression, write::ZlibEncoder};
+    use getrandom::SysRng;
     use image::RgbaImage;
-    use rand::{RngCore, rngs::OsRng};
-    use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey, traits::PublicKeyParts};
+    use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey, traits::PublicKeyParts};
     use std::fs;
     use std::io::Write;
     use tempfile::tempdir;
@@ -4284,19 +4288,20 @@ mod tests {
     #[test]
     fn ra2ne_fixed_width_client_key_encrypts_a_sixteen_byte_server_random() {
         // noVNC sends both n and e as 256-byte unsigned big-endian values.
-        let client_private = RsaPrivateKey::new(&mut OsRng, 2048).expect("client key");
-        let client_public = RsaPublicKey::from(&client_private);
-        let modulus = unsigned_fixed(client_public.n(), 256).expect("fixed modulus");
-        let exponent = unsigned_fixed(client_public.e(), 256).expect("fixed exponent");
-        let wire_public = RsaPublicKey::new(
-            rsa::BigUint::from_bytes_be(&modulus),
-            rsa::BigUint::from_bytes_be(&exponent),
+        let mut crypto_rng = SysRng;
+        let client_private = PrivateKey::new(&mut crypto_rng, 2048).expect("client key");
+        let client_public = PublicKey::from(&client_private);
+        let modulus = unsigned_fixed(&client_public.n_bytes(), 256).expect("fixed modulus");
+        let exponent = unsigned_fixed(&client_public.e_bytes(), 256).expect("fixed exponent");
+        let wire_public = PublicKey::new(
+            BoxedUint::from_be_slice(&modulus, 2048).expect("fixed-width modulus"),
+            BoxedUint::from_be_slice(&exponent, 2048).expect("fixed-width exponent"),
         )
         .expect("noVNC-format public key");
         let mut server_random = [0_u8; 16];
-        OsRng.fill_bytes(&mut server_random);
+        getrandom::fill(&mut server_random).expect("system random");
         let ciphertext = wire_public
-            .encrypt(&mut OsRng, Pkcs1v15Encrypt, &server_random)
+            .encrypt(&mut crypto_rng, Pkcs1v15Encrypt, &server_random)
             .expect("RSAES-PKCS1-v1_5 encryption");
 
         assert_eq!(ciphertext.len(), 256);
